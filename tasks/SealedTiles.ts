@@ -116,7 +116,11 @@ task("task:smoke", "Play a full game end to end with signers 0 (host) and 1 (gue
     const g = await readHand(hre, address, id, 1);
     console.log(`host sees ${h.join(",")}  guest sees ${g.join(",")}`);
     // Simple strategy: each player plays tiles from lowest to highest, so the best tile lands on round 5.
-    const order = (hand: number[]) => hand.map((v, i) => [v, i]).sort((x, y) => x[0] - y[0]).map((x) => x[1]);
+    const order = (hand: number[]) =>
+      hand
+        .map((v, i) => [v, i])
+        .sort((x, y) => x[0] - y[0])
+        .map((x) => x[1]);
     const ho = order(h);
     const go = order(g);
     for (let r = 0; r < 5; r++) {

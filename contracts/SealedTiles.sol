@@ -5,6 +5,7 @@ import {FHE, ebool, euint8} from "@fhevm/solidity/lib/FHE.sol";
 import {ZamaEthereumConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 
 /// @title Sealed Tiles — a two-player hidden-hand duel on the Zama Protocol
+/// @author Tran Hoai Phu (github.com/TranHoaiPhu)
 /// @notice Each player is dealt five tiles (values 1..16) from onchain FHE randomness. Only the owner of a
 ///         hand can decrypt it. Over five rounds both players commit one tile; round r is worth r points and the
 ///         higher tile takes them. Tile values, the tile on the table and running scores stay encrypted, so moving
@@ -12,11 +13,13 @@ import {ZamaEthereumConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 ///         publicly decryptable; anyone can then submit the KMS decryption proof to settle the game and record
 ///         the clear deal onchain, so the whole game is verifiable after the fact.
 contract SealedTiles is ZamaEthereumConfig {
+    /// @notice Tiles dealt to each player.
     uint8 public constant HAND_SIZE = 5;
+    /// @notice Rounds per game; round r (1-based) is worth r points.
     uint8 public constant ROUNDS = 5;
     /// @notice Tiles are drawn uniformly from [1, TILE_RANGE].
     uint8 public constant TILE_RANGE = 16;
-    /// @notice Inactivity window after which a player who already moved can claim a forfeit win.
+    /// @notice Inactivity window (seconds) after which a player who already moved can claim a forfeit win.
     uint64 public immutable moveTimeout;
 
     enum Status {
@@ -30,7 +33,9 @@ contract SealedTiles is ZamaEthereumConfig {
 
     /// @notice Round outcome codes stored (encrypted) per round: 0 = tie, 1 = host won, 2 = guest won.
     uint8 public constant OUTCOME_TIE = 0;
+    /// @notice Outcome code: the host took the round.
     uint8 public constant OUTCOME_HOST = 1;
+    /// @notice Outcome code: the guest took the round.
     uint8 public constant OUTCOME_GUEST = 2;
 
     struct Game {
@@ -55,17 +60,45 @@ contract SealedTiles is ZamaEthereumConfig {
         euint8[ROUNDS] outcome;
     }
 
+    /// @notice Id of the most recently created game (ids start at 1).
     uint256 public gameCount;
-    mapping(uint256 => Game) private _games;
-    mapping(uint256 => Secrets) private _secrets;
-    mapping(address => uint256) public wins;
+    mapping(uint256 gameId => Game game) private _games;
+    mapping(uint256 gameId => Secrets secrets) private _secrets;
+    /// @notice Settled (non-tie) wins per address, including forfeit wins.
+    mapping(address player => uint256 count) public wins;
 
+    /// @notice A table was opened.
+    /// @param gameId New game id
+    /// @param host Creator (player 0)
+    /// @param invited Only address allowed to join, or zero for an open table
     event GameCreated(uint256 indexed gameId, address indexed host, address indexed invited);
+    /// @notice A guest joined and both hands were dealt.
+    /// @param gameId Game id
+    /// @param guest Joining player (player 1)
     event GameJoined(uint256 indexed gameId, address indexed guest);
+    /// @notice The host cancelled an open table.
+    /// @param gameId Game id
     event GameCancelled(uint256 indexed gameId);
+    /// @notice A player committed an (encrypted) tile.
+    /// @param gameId Game id
+    /// @param player Committing player
+    /// @param round 0-based round index
+    /// @param slot Public slot index (0-4); the value stays encrypted
     event TileCommitted(uint256 indexed gameId, address indexed player, uint8 round, uint8 slot);
+    /// @notice Both tiles were compared under FHE.
+    /// @param gameId Game id
+    /// @param round Number of resolved rounds so far (1-5)
     event RoundResolved(uint256 indexed gameId, uint8 round);
+    /// @notice The final scores and hands were made publicly decryptable.
+    /// @param gameId Game id
+    /// @param handles Handles to public-decrypt, in `settle` order
     event RevealRequested(uint256 indexed gameId, bytes32[] handles);
+    /// @notice The game ended.
+    /// @param gameId Game id
+    /// @param winner Winner, or zero on a tie
+    /// @param hostScore Clear host score (0 on forfeit)
+    /// @param guestScore Clear guest score (0 on forfeit)
+    /// @param forfeit True when won by timeout
     event GameSettled(uint256 indexed gameId, address winner, uint8 hostScore, uint8 guestScore, bool forfeit);
 
     error UnknownGame();
@@ -80,6 +113,8 @@ contract SealedTiles is ZamaEthereumConfig {
     error NotTimedOut();
     error NothingToClaim();
 
+    /// @notice Deploy with the forfeit window.
+    /// @param moveTimeout_ Inactivity window in seconds
     constructor(uint64 moveTimeout_) {
         moveTimeout = moveTimeout_;
     }
@@ -87,6 +122,8 @@ contract SealedTiles is ZamaEthereumConfig {
     // ---------------------------------------------------------------- lobby
 
     /// @notice Open a new table. Pass `invited = address(0)` to let anyone join.
+    /// @param invited Address allowed to join, or zero for an open table
+    /// @return gameId Id of the new game
     function createGame(address invited) external returns (uint256 gameId) {
         if (invited == msg.sender) revert CannotPlaySelf();
         gameId = ++gameCount;
@@ -98,6 +135,8 @@ contract SealedTiles is ZamaEthereumConfig {
         emit GameCreated(gameId, msg.sender, invited);
     }
 
+    /// @notice Cancel your own table before anyone joins.
+    /// @param gameId Game id
     function cancelGame(uint256 gameId) external {
         Game storage g = _game(gameId);
         _expect(g, Status.Open);
@@ -107,6 +146,7 @@ contract SealedTiles is ZamaEthereumConfig {
     }
 
     /// @notice Join an open table. This deals both hands from encrypted onchain randomness.
+    /// @param gameId Game id
     function joinGame(uint256 gameId) external {
         Game storage g = _game(gameId);
         _expect(g, Status.Open);
@@ -118,8 +158,8 @@ contract SealedTiles is ZamaEthereumConfig {
 
         Secrets storage s = _secrets[gameId];
         address[2] memory players = [g.host, msg.sender];
-        for (uint8 p = 0; p < 2; p++) {
-            for (uint8 i = 0; i < HAND_SIZE; i++) {
+        for (uint8 p = 0; p < 2; ++p) {
+            for (uint8 i = 0; i < HAND_SIZE; ++i) {
                 // randEuint8(16) is uniform on [0, 15]; shift to [1, 16]. Nobody, not even the
                 // contract or a validator, learns the value: only the owner gets decrypt rights.
                 euint8 tile = FHE.add(FHE.randEuint8(TILE_RANGE), 1);
@@ -139,6 +179,8 @@ contract SealedTiles is ZamaEthereumConfig {
 
     /// @notice Commit the tile in `slot` of your hand for the current round. Only the slot index is public;
     ///         the tile value stays encrypted, so the order in which players commit does not matter.
+    /// @param gameId Game id
+    /// @param slot Unused slot of your hand (0-4)
     function playTile(uint256 gameId, uint8 slot) external {
         Game storage g = _game(gameId);
         _expect(g, Status.Active);
@@ -195,7 +237,7 @@ contract SealedTiles is ZamaEthereumConfig {
         if (points == ROUNDS) {
             g.status = Status.Revealing;
             bytes32[] memory handles = _revealHandles(s);
-            for (uint256 i = 0; i < handles.length; i++) {
+            for (uint256 i = 0; i < handles.length; ++i) {
                 FHE.makePubliclyDecryptable(euint8.wrap(handles[i]));
             }
             emit RevealRequested(gameId, handles);
@@ -206,6 +248,8 @@ contract SealedTiles is ZamaEthereumConfig {
 
     /// @notice Handles that must be public-decrypted (in this exact order) to settle a game:
     ///         [hostScore, guestScore, hostHand[0..4], guestHand[0..4]].
+    /// @param gameId Game id
+    /// @return The 12 ciphertext handles
     function revealHandles(uint256 gameId) external view returns (bytes32[] memory) {
         Game storage g = _game(gameId);
         if (g.status != Status.Revealing && g.status != Status.Finished) revert BadStatus(Status.Revealing, g.status);
@@ -213,6 +257,7 @@ contract SealedTiles is ZamaEthereumConfig {
     }
 
     /// @notice Settle a game with the KMS public decryption result. Permissionless: the proof is what counts.
+    /// @param gameId Game id
     /// @param abiEncodedClearValues `abi.encode` of the 12 clear values, in `revealHandles` order.
     /// @param decryptionProof KMS signatures returned by the relayer's `publicDecrypt`.
     function settle(uint256 gameId, bytes calldata abiEncodedClearValues, bytes calldata decryptionProof) external {
@@ -223,18 +268,19 @@ contract SealedTiles is ZamaEthereumConfig {
         uint8[2 + 2 * HAND_SIZE] memory v = abi.decode(abiEncodedClearValues, (uint8[12]));
         g.clearScore[0] = v[0];
         g.clearScore[1] = v[1];
-        for (uint8 i = 0; i < HAND_SIZE; i++) {
+        for (uint8 i = 0; i < HAND_SIZE; ++i) {
             g.clearHand[0][i] = v[2 + i];
             g.clearHand[1][i] = v[2 + HAND_SIZE + i];
         }
         g.status = Status.Finished;
         if (v[0] > v[1]) g.winner = g.host;
         else if (v[1] > v[0]) g.winner = g.guest;
-        if (g.winner != address(0)) wins[g.winner] += 1;
+        if (g.winner != address(0)) ++wins[g.winner];
         emit GameSettled(gameId, g.winner, v[0], v[1], false);
     }
 
     /// @notice If your opponent stalls for `moveTimeout` after you committed this round, take the win.
+    /// @param gameId Game id
     function claimTimeout(uint256 gameId) external {
         Game storage g = _game(gameId);
         _expect(g, Status.Active);
@@ -244,29 +290,41 @@ contract SealedTiles is ZamaEthereumConfig {
         g.status = Status.Finished;
         g.forfeit = true;
         g.winner = msg.sender;
-        wins[msg.sender] += 1;
+        ++wins[msg.sender];
         emit GameSettled(gameId, msg.sender, 0, 0, true);
     }
 
     // ---------------------------------------------------------------- views
 
+    /// @notice Public state of a game.
+    /// @param gameId Game id
+    /// @return The game record
     function getGame(uint256 gameId) external view returns (Game memory) {
         return _game(gameId);
     }
 
     /// @notice Encrypted hand handles for `player` (decryptable only by that player until the reveal).
+    /// @param gameId Game id
+    /// @param player Host or guest
+    /// @return Five euint8 handles
     function getHand(uint256 gameId, address player) external view returns (euint8[HAND_SIZE] memory) {
         Game storage g = _game(gameId);
         return _secrets[gameId].hand[_seat(g, player)];
     }
 
     /// @notice Encrypted running score of `player` (decryptable only by that player until the reveal).
+    /// @param gameId Game id
+    /// @param player Host or guest
+    /// @return euint8 score handle
     function getScore(uint256 gameId, address player) external view returns (euint8) {
         Game storage g = _game(gameId);
         return _secrets[gameId].score[_seat(g, player)];
     }
 
     /// @notice Encrypted outcome of resolved round `r` (0-based), decryptable by both players.
+    /// @param gameId Game id
+    /// @param r 0-based round index
+    /// @return euint8 handle (0 tie, 1 host, 2 guest)
     function getRoundOutcome(uint256 gameId, uint8 r) external view returns (euint8) {
         _game(gameId);
         return _secrets[gameId].outcome[r];
@@ -278,7 +336,7 @@ contract SealedTiles is ZamaEthereumConfig {
         handles = new bytes32[](2 + 2 * HAND_SIZE);
         handles[0] = FHE.toBytes32(s.score[0]);
         handles[1] = FHE.toBytes32(s.score[1]);
-        for (uint8 i = 0; i < HAND_SIZE; i++) {
+        for (uint8 i = 0; i < HAND_SIZE; ++i) {
             handles[2 + i] = FHE.toBytes32(s.hand[0][i]);
             handles[2 + HAND_SIZE + i] = FHE.toBytes32(s.hand[1][i]);
         }
