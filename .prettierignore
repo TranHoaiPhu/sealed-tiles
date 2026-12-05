@@ -23,3 +23,6 @@ coverage.json
 package-lock.json
 pnpm-lock.yaml
 yarn.lock
+
+# frontend has its own toolchain
+frontend

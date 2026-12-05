@@ -119,6 +119,15 @@ describe("SealedTiles", function () {
       await expect(game.connect(guest).joinGame(1)).to.be.revertedWithCustomError(game, "BadStatus");
     });
 
+    it("does not seat an invited address until it actually joins", async function () {
+      await (await game.connect(host).createGame(guest.address)).wait();
+      await expect(game.getHand(1, guest.address)).to.be.revertedWithCustomError(game, "NotAPlayer");
+      await expect(game.connect(guest).playTile(1, 0)).to.be.revertedWithCustomError(game, "BadStatus");
+      await (await game.connect(guest).joinGame(1)).wait();
+      await expect(game.getHand(1, eve.address)).to.be.revertedWithCustomError(game, "NotAPlayer");
+      expect((await game.getHand(1, guest.address)).length).to.eq(5);
+    });
+
     it("reverts on unknown games", async function () {
       await expect(game.getGame(42)).to.be.revertedWithCustomError(game, "UnknownGame");
       await expect(game.connect(guest).joinGame(42)).to.be.revertedWithCustomError(game, "UnknownGame");
